@@ -213,7 +213,8 @@ pub(crate) struct AudioState {
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
     midi: Option<Arc<midi::MidiFeed>>,
-    /// Live MIDI events of this callback not played yet: frames (session rate) until each is due.
+    /// Live MIDI events not played yet, of this callback and earlier ones ([`MIDI_WAITING`] at most): frames (session
+    /// rate) until each is due.
     midi_pending: Vec<(i64, LiveMidi)>,
     /// The delay every live event gets so that all keep their spacing: one callback (frames).
     midi_delay: i64,
@@ -297,9 +298,14 @@ pub(crate) struct AudioState {
     forget_shared: Vec<TrackId>,
 }
 
-/// Live MIDI events one device callback can take in. More than that in one callback counts as
-/// lost input for the ports concerned (see `take_midi`).
+/// Live MIDI events the engine is handed in one block, within what every instrument's own event
+/// queue holds. More than that due in one block wait for the next one ([`AudioState::due_midi`]).
 pub(crate) const MIDI_EVENTS: usize = 256;
+
+/// Live MIDI events waiting to be played: all that one callback can find in the queue from the
+/// devices, on top of as many still waiting from the callbacks before. More than that counts as
+/// lost input for the ports concerned (see `capture_midi`).
+pub(crate) const MIDI_WAITING: usize = 2 * midi::INCOMING;
 
 fn new_engine(sr: f32) -> MixEngine {
     let mut m = MixEngine::new(sr, BLOCK);
@@ -353,7 +359,7 @@ impl AudioState {
             recording: false,
             punch: None,
             midi: None,
-            midi_pending: Vec::with_capacity(MIDI_EVENTS),
+            midi_pending: Vec::with_capacity(MIDI_WAITING),
             midi_delay: 0,
             midi_lost: 0,
             audition_from: 0,
@@ -829,8 +835,8 @@ impl AudioState {
                 let due = self.midi_pending.last().map_or(due, |(last, _)| due.max(*last));
                 self.midi_pending.push((due, e));
             } else {
-                // More than one callback holds: this event is not played (it is recorded), and
-                // its port lets go of its notes.
+                // More than can wait: this event is not played (it is recorded), and its port
+                // lets go of its notes.
                 unplayed |= midi_port_bit(e.port);
             }
         }
@@ -890,29 +896,23 @@ impl AudioState {
         }
     }
 
-    /// Hand the engine the live MIDI events due in the next `n` frames.
+    /// Hand the engine the live MIDI events due in the next `n` frames, at most [`MIDI_EVENTS`]:
+    /// the rest of a dense burst follows at the start of the next block, in order.
     fn due_midi(&mut self, n: usize) {
         self.mix.midi.clear();
         // Ports that lost events let go of their notes at the start of this block.
         self.mix.midi_lost = std::mem::take(&mut self.midi_lost);
         let frames = i64::try_from(n).unwrap_or(i64::MAX);
         let out = &mut self.mix.midi;
-        let mut lost = 0u64;
         self.midi_pending.retain_mut(|(due, e)| {
-            if *due >= frames {
-                *due -= frames;
+            // The list is in order of due time, so once the block is full all that follows waits.
+            if *due >= frames || out.len() >= MIDI_EVENTS {
+                *due = due.saturating_sub(frames).max(0);
                 return true;
-            }
-            if out.len() >= out.capacity() {
-                // The engine's list is full (it holds as much as `midi_pending`, so this does
-                // not happen): treated like any other event that is not played.
-                lost |= midi_port_bit(e.port);
-                return false;
             }
             out.push(LiveMidi { offset: u32::try_from(*due).unwrap_or(0), ..*e });
             false
         });
-        self.midi_lost(lost);
     }
 
     /// Whether what is rendered now is played after the end of playback: the transport stops with
@@ -1776,11 +1776,37 @@ impl Side {
         instances
     }
 
-    fn plan(&self, s: &Session, gens: &StateGenerations) -> PreparedSlots {
+    /// `specs`, where a plugin to be made again only because its track has another width goes on from
+    /// its settings of now, which the stored state can be behind. Also the stored states those
+    /// replace (`None` for a slot with none), for a plugin that refuses the settings of now.
+    fn with_live_settings(
+        &mut self,
+        mut specs: Vec<soundcraft_mix::InstanceSpec>,
+        gens: &StateGenerations,
+    ) -> (Vec<soundcraft_mix::InstanceSpec>, HashMap<(TrackId, usize), Option<Vec<u8>>>) {
+        let mut stored = HashMap::new();
+        for spec in &mut specs {
+            let key = (spec.track, spec.slot);
+            let rewidened = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch != spec.ch)
+                && self.made_for.get(&key).copied().unwrap_or(0) == gens.get(&key).copied().unwrap_or(0);
+            if rewidened
+                && !self.refused.contains(&key)
+                && let Some(state) = self.states.get_mut(&key).and_then(|r| r.save_state())
+            {
+                stored.insert(key, spec.state.replace(state));
+            }
+        }
+        (specs, stored)
+    }
+
+    fn plan(&mut self, s: &Session, gens: &StateGenerations) -> PreparedSlots {
         let rate = s.sample_rate.as_f64() as f32;
         let same_rate = (rate - self.rate).abs() <= 0.5;
         let mut plan = PreparedSlots { rate, keep: HashSet::new(), handles: Vec::new(), instances: Vec::new(), failed: Vec::new() };
-        for spec in soundcraft_mix::instance_specs(s) {
+        let specs = soundcraft_mix::instance_specs(s);
+        // A rate change makes every instance anew, so there is nothing live to read settings from.
+        let (specs, stored) = if same_rate { self.with_live_settings(specs, gens) } else { (specs, HashMap::new()) };
+        for spec in specs {
             let key = (spec.track, spec.slot);
             let generation = gens.get(&key).copied().unwrap_or(0);
             let impulse = spec.impulse.and_then(|id| s.pool.get(id));
@@ -1796,7 +1822,15 @@ impl Side {
             }
             // On a rate change the whole old engine goes in the same envelope.
             let was_live = same_rate && same_slot && self.shadow.get(&key).is_some_and(|(_, _, made)| *made);
-            let made = soundcraft_mix::create_spec_instance(&spec, s, rate, BLOCK);
+            let mut made = soundcraft_mix::create_spec_instance(&spec, s, rate, BLOCK);
+            if made.as_ref().is_some_and(|m| m.refused_state)
+                && let Some(was) = stored.get(&key)
+            {
+                // The plugin refused its settings of now: it starts from what the session holds, that
+                // state or, with none, its defaults.
+                let again = soundcraft_mix::InstanceSpec { state: was.clone(), ..spec.clone() };
+                made = soundcraft_mix::create_spec_instance(&again, s, rate, BLOCK).or(made);
+            }
             let mut slot = PreparedSlot {
                 key,
                 id: spec.id.clone(),
